@@ -1,6 +1,6 @@
 [package]
 name = "stream-live-translate"
-version = "0.0.36"
+version = "0.0.37"
 edition = "2021"
 rust-version = "1.74"
 authors = ["Stream Live Translate Contributors"]
@@ -55,6 +55,10 @@ tower-http = { version = "0.5", features = ["fs", "trace", "cors", "set-header"]
 http = "1.1"
 http-body-util = "0.1"
 bytes = "1.7"
+
+# HTTP + SSE client for HTTP/SSE based recognition APIs
+# (火山方舟 Seed 2.0 lite 音频理解、阶跃星辰 StepAudio 3 ASR Max).
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "stream"] }
 
 # Audio capture (cross-platform loopback)
 cpal = "0.15"

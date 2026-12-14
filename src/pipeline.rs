@@ -9,12 +9,13 @@
 //! the LLM.  We also keep a per-frame RMS in a shared ring buffer so the
 //! admin panel can render a live "input level" meter.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{info, warn};
 
 use crate::audio::AudioCapturer;
@@ -27,6 +28,18 @@ pub struct PipelineHandle {
     inner: Arc<Mutex<Option<PipelineInner>>>,
     shutdown: tokio::sync::watch::Sender<bool>,
     pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    /// Wakes `watch()` immediately when a restart is requested (admin
+    /// "restart", config save, or LLM session ended). Without this the
+    /// run-loop only noticed a restart on its 2-second tick, so speech right
+    /// after "重启管线" was dropped and a freshly started pipeline looked
+    /// like it did nothing.
+    restart_notify: Notify,
+    /// Set by the LLM task when its session ends on its own (server close,
+    /// network error, provider failure) while the pipeline is still alive.
+    llm_ended: AtomicBool,
+    /// True when that LLM session ended within seconds of connecting -> the
+    /// run-loop backs off instead of reconnecting in a hot loop.
+    llm_fast_failure: AtomicBool,
 }
 
 struct PipelineInner {
@@ -36,10 +49,17 @@ struct PipelineInner {
     _llm_task: tokio::task::JoinHandle<()>,
     _vad_task: tokio::task::JoinHandle<()>,
     _audio_task: tokio::task::JoinHandle<()>,
+    /// Cleared when this pipeline generation is torn down. The LLM task
+    /// checks it so an intentional restart (abort) is not mistaken for a
+    /// session failure that should trigger another restart.
+    alive: Arc<AtomicBool>,
 }
 
 impl Drop for PipelineInner {
     fn drop(&mut self) {
+        // Mark dead BEFORE aborting so a task that is winding down does not
+        // ask for a pipeline restart.
+        self.alive.store(false, Ordering::SeqCst);
         // Dropping a JoinHandle only detaches the task; without abort() the
         // old LLM/audio tasks (and the open WebSocket session) would leak
         // and keep running across restarts.
@@ -56,6 +76,9 @@ impl PipelineHandle {
             inner: Arc::new(Mutex::new(None)),
             shutdown,
             shutdown_rx,
+            restart_notify: Notify::new(),
+            llm_ended: AtomicBool::new(false),
+            llm_fast_failure: AtomicBool::new(false),
         }
     }
 
@@ -63,21 +86,41 @@ impl PipelineHandle {
         self.inner.lock().is_some()
     }
 
-    /// Stop the current run; the outer run-loop immediately starts a new
-    /// pipeline with the (possibly updated) config. Used by /api/restart
-    /// and by the config-change watcher.
+    /// Stop the current run; the run-loop wakes up immediately and starts a
+    /// fresh pipeline with the (possibly updated) config. Used by /api/restart,
+    /// by the config-change watcher and when the LLM session dies.
     pub async fn restart(&self) {
+        self.clear_inner();
+        self.restart_notify.notify_one();
+    }
+
+    /// Drop the active pipeline generation, if any (aborts its tasks and
+    /// releases its ingest registration).
+    fn clear_inner(&self) {
         let mut guard = self.inner.lock();
         if let Some(inner) = guard.take() {
             drop(inner);
         }
     }
 
+    fn mark_llm_ended(&self, fast_failure: bool) {
+        self.llm_ended.store(true, Ordering::SeqCst);
+        self.llm_fast_failure.store(fast_failure, Ordering::SeqCst);
+        self.restart_notify.notify_one();
+    }
+
+    fn take_llm_ended(&self) -> (bool, bool) {
+        let ended = self.llm_ended.swap(false, Ordering::SeqCst);
+        let fast = self.llm_fast_failure.swap(false, Ordering::SeqCst);
+        (ended, fast)
+    }
+
     /// Permanent shutdown (process exit). The outer run-loop sees the
     /// shutdown flag and terminates for good.
     pub async fn shutdown(&self) {
         let _ = self.shutdown.send(true);
-        self.restart().await;
+        self.clear_inner();
+        self.restart_notify.notify_one();
     }
 }
 
@@ -99,6 +142,9 @@ async fn run(
         if *handle.shutdown_rx.borrow() {
             return;
         }
+        // Drop any stale generation first: its ingest guard must be released
+        // before the new pipeline registers its own sender channel.
+        handle.clear_inner();
         let result = try_start(&state, &handle).await;
         match result {
             Ok(()) => {
@@ -106,7 +152,6 @@ async fn run(
                 // Clear any stale error from a previous failed attempt so
                 // the admin panel shows a healthy state.
                 state.status.write().last_error = None;
-                backoff = Duration::from_secs(2);
             }
             Err(e) => {
                 warn!(error = %e, "pipeline failed");
@@ -123,26 +168,57 @@ async fn run(
                 continue;
             }
         }
-        watch(&state, &handle).await;
+        let exit = watch(&state, &handle).await;
+        let (llm_ended, llm_fast_failure) = handle.take_llm_ended();
+        handle.clear_inner();
+        if matches!(exit, WatchExit::Shutdown) || *handle.shutdown_rx.borrow() {
+            return;
+        }
+        if llm_ended && llm_fast_failure {
+            // The LLM session died right after connecting (bad key/model,
+            // API outage, ...). Back off so we don't hammer the endpoint.
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(10));
+        } else {
+            // Config change, manual restart, or a session that had been
+            // healthy and then dropped: rebuild immediately.
+            backoff = Duration::from_secs(2);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 
-async fn watch(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) {
-    let mut last_provider = state.config.read().llm.provider.clone();
-    let mut last_api_key = state.config.read().llm.api_key.clone();
-    let mut last_model = state.config.read().llm.model.clone();
-    let mut last_endpoint = state.config.read().llm.endpoint.clone();
-    let mut last_audio_mode = state.config.read().audio.mode.clone();
-    let mut last_device = state.config.read().audio.device.clone();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchExit {
+    Shutdown,
+    Restart,
+}
+
+async fn watch(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> WatchExit {
+    let last_provider = state.config.read().llm.provider.clone();
+    let last_api_key = state.config.read().llm.api_key.clone();
+    let last_model = state.config.read().llm.model.clone();
+    let last_endpoint = state.config.read().llm.endpoint.clone();
+    let last_audio_mode = state.config.read().audio.mode.clone();
+    let last_device = state.config.read().audio.device.clone();
     let mut last_audio_active = state.status.read().audio_active;
-    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
     loop {
-        ticker.tick().await;
+        tokio::select! {
+            _ = handle.restart_notify.notified() => {
+                return if *handle.shutdown_rx.borrow() {
+                    WatchExit::Shutdown
+                } else {
+                    WatchExit::Restart
+                };
+            }
+            _ = ticker.tick() => {}
+        }
         if *handle.shutdown_rx.borrow() {
-            return;
+            return WatchExit::Shutdown;
         }
         if !handle.is_running() {
-            return;
+            return WatchExit::Restart;
         }
         let cur = state.config.read().clone();
         if cur.llm.provider != last_provider
@@ -153,28 +229,22 @@ async fn watch(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) {
             || cur.audio.device != last_device
         {
             info!("config changed, restarting pipeline");
-            last_provider = cur.llm.provider.clone();
-            last_api_key = cur.llm.api_key.clone();
-            last_model = cur.llm.model.clone();
-            last_endpoint = cur.llm.endpoint.clone();
-            last_audio_mode = cur.audio.mode.clone();
-            last_device = cur.audio.device.clone();
-            handle.restart().await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            return;
+            return WatchExit::Restart;
         }
-        // Detect audio stream disconnect (e.g., paused live stream in OBS).
-        // When audio goes from active to inactive, we should restart the pipeline
-        // so it can reconnect when audio resumes.
-        let audio_active = state.status.read().audio_active;
-        if last_audio_active && !audio_active {
-            info!("audio stream disconnected, restarting pipeline to prepare for reconnection");
+        // Detect audio stream disconnect (e.g. paused live stream) for the
+        // cpal capture modes. In `obs_filter` mode `audio_active` only
+        // mirrors whether the OBS plugin's TCP feed is attached: the ingest
+        // listener and its sender registration survive a plugin reconnect,
+        // so restarting the LLM session here would only drop buffered speech
+        // and interrupt subtitles for no reason.
+        if cur.audio.mode != "obs_filter" {
+            let audio_active = state.status.read().audio_active;
+            if last_audio_active && !audio_active {
+                info!("audio stream disconnected, restarting pipeline to prepare for reconnection");
+                return WatchExit::Restart;
+            }
             last_audio_active = audio_active;
-            handle.restart().await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            return;
         }
-        last_audio_active = audio_active;
     }
 }
 
@@ -208,7 +278,14 @@ async fn try_start(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> Resul
     }
     {
         let mut s = state.status.write();
-        s.audio_active = true;
+        // In obs_filter mode audio only becomes active once the OBS plugin
+        // connects to the ingest port; claiming true before that hid the
+        // real state from the admin panel and from the watcher.
+        s.audio_active = if use_obs_filter {
+            crate::ingest::active_connections() > 0
+        } else {
+            true
+        };
         s.last_error = None;
     }
     let sink = state.subtitle.sink();
@@ -264,13 +341,24 @@ async fn try_start(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> Resul
 
     // LLM task. Owns `speech_rx`.
     let llm_state = state.clone();
+    let llm_handle = state.pipeline.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let llm_alive = alive.clone();
     let llm_task = tokio::spawn(async move {
+        let started = Instant::now();
         let provider = match crate::llm::build(&llm_state.config.read().llm) {
             Ok(p) => p,
             Err(e) => {
-                let mut s = llm_state.status.write();
-                s.last_error = Some(format!("{e:#}"));
-                s.llm_connected = false;
+                if llm_alive.load(Ordering::SeqCst) {
+                    let mut s = llm_state.status.write();
+                    s.last_error = Some(format!("{e:#}"));
+                    s.llm_connected = false;
+                    drop(s);
+                    // A provider that cannot even be built (e.g. bad model
+                    // name) used to leave the pipeline "running" with a dead
+                    // LLM task forever; ask the run-loop for a fresh attempt.
+                    llm_handle.mark_llm_ended(true);
+                }
                 return;
             }
         };
@@ -278,7 +366,8 @@ async fn try_start(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> Resul
             let mut s = llm_state.status.write();
             s.llm_connected = true;
         }
-        match provider.run(speech_rx, sink.clone()).await {
+        let outcome = provider.run(speech_rx, sink.clone()).await;
+        match outcome {
             Ok(_) => {
                 let mut s = llm_state.status.write();
                 s.llm_connected = false;
@@ -290,6 +379,14 @@ async fn try_start(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> Resul
                 s.last_error = Some(format!("{e:#}"));
             }
         }
+        // If this pipeline generation is still alive, the realtime session
+        // ended on its own (server close / network drop / provider error).
+        // Nothing else would notice: subtitles would silently stop working
+        // until the user manually clicked "重启管线". Trigger a rebuild.
+        if llm_alive.load(Ordering::SeqCst) {
+            let fast_failure = started.elapsed() < Duration::from_secs(15);
+            llm_handle.mark_llm_ended(fast_failure);
+        }
     });
 
     *handle.inner.lock() = Some(PipelineInner {
@@ -298,6 +395,7 @@ async fn try_start(state: &Arc<AppState>, handle: &Arc<PipelineHandle>) -> Resul
         _llm_task: llm_task,
         _vad_task: tokio::spawn(async move {}), // legacy placeholder
         _audio_task: audio_task,
+        alive,
     });
 
     Ok(())

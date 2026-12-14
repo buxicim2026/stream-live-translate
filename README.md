@@ -138,7 +138,16 @@ OBS Studio 插件（30+以上版本）
 
 - 通义 Qwen Realtime 语音（同传 / ASR / Qwen-Audio）
 - 智谱 GLM-Realtime
-- OpenAI Realtime
+- OpenAI Realtime / Azure OpenAI Realtime
+- Google Gemini Live
+- Deepgram 实时转写（`nova-3` 等）
+- AssemblyAI 实时转写（Streaming v3）
+- 火山引擎 · 豆包流式语音识别 2.0（`seed-asr-realtime-2.0` / `volc.seedasr.sauc.duration` 等）
+- 火山方舟 · Seed 2.0 lite 语音转写（`doubao-seed-2-0-lite-*`，Responses API 音频理解）
+- 腾讯云 · 混元 ASR 3.0（`Hy-ASR`）与实时语音识别大模型引擎
+- 阶跃星辰 · StepAudio 3 ASR Max（`stepaudio-3-asr-max`，HTTP+SSE 按句提交）
+- 讯飞 · 实时语音转写（RTASR）
+- 本地 FunASR 流式识别
 
 通义新版已适配：
 
@@ -151,6 +160,16 @@ OBS Studio 插件（30+以上版本）
 ---
 
 ## 更新日志
+
+### v0.0.37
+
+- **新增**：腾讯云 · 混元 ASR 3.0（`Hy-ASR`）实时语音识别适配（HMAC-SHA1 签名、200ms 分帧、4 分 30 秒自动换 `voice_id` 重连）
+- **新增**：阶跃星辰 · StepAudio 3 ASR Max（`stepaudio-3-asr-max`，HTTP + SSE，按句提交）
+- **新增**：火山方舟 · Seed 2.0 lite 音频理解转写（`doubao-seed-2-0-lite-*`，Responses API 流式）
+- **适配**：豆包流式语音识别 2.0 友好模型名映射（`doubao-seed-asr-2.0` 等）及新版豆包实时语音识别 Realtime JSON 协议（`seed-asr-realtime-2.0`）
+- **修复**：刚打开 OBS 后 LLM 会话异常结束时管线不自动重建、overlay 不出字幕，需要手动重启管线的问题
+- **修复**：监听源不可见时仍会继续翻译，现在 OBS 插件在源不可见时自动暂停翻译并丢弃缓冲区旧音频
+- **其他**：管理面板「模型适配说明」同步新增厂商说明
 
 ### v0.0.34
 

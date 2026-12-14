@@ -197,15 +197,18 @@
       className: "online-hint"
     },
     "volc": {
-      boxHtml: `<strong>🔥 火山引擎 · 豆包流式语音识别</strong><br />国内直播最常用、性价比高，<strong>边说边出字</strong>。Key 填豆包语音控制台的 <strong>API Key</strong>；Model 字段填<strong>资源 ID</strong>（默认 <code>volc.seedasr.sauc.duration</code> = 2.0 小时版）。<br /><strong>注意：</strong>需先在控制台开通「流式语音识别」，并保证该资源 ID 已授权；本适配走官方二进制协议（16kHz PCM），分句结果会自动断句。<strong>只做识别、不做翻译。</strong>`,
-      modelPlaceholder: "volc.seedasr.sauc.duration",
+      boxHtml: `<strong>🔥 火山引擎 · 豆包流式语音识别</strong><br />国内直播最常用、性价比高，<strong>边说边出字</strong>。Key 填豆包语音控制台的 <strong>API Key</strong>。<br /><strong>两种模型填法：</strong><br />① 豆包流式识别 2.0 / 1.0：填<strong>资源 ID</strong>（<code>volc.seedasr.sauc.duration</code> = 2.0 小时版，默认）或友好名（<code>doubao-seed-asr-2.0</code> / <code>doubao-seed-asr-2.0-concurrent</code> / <code>doubao-bigasr-1.0</code>，插件自动映射）；走官方二进制协议。<br />② 豆包实时语音识别（新版 Realtime 事件协议）：填 <code>seed-asr-realtime-2.0</code>，插件自动切到 <code>/api/v3/speech-to-text/realtime</code> 纯 JSON 事件协议（session.create → input_audio_buffer.append → session.close）。<br /><strong>注意：</strong>需先在控制台开通服务并保证资源已授权。<strong>只做识别、不做翻译。</strong>`,
+      modelPlaceholder: "volc.seedasr.sauc.duration 或 seed-asr-realtime-2.0",
       modelSuggestions: [
-        { value: "volc.seedasr.sauc.duration", label: "豆包流式识别 2.0 · 小时版（推荐）" },
-        { value: "volc.seedasr.sauc.concurrent", label: "豆包流式识别 2.0 · 并发版" },
+        { value: "doubao-seed-asr-2.0", label: "豆包流式识别 2.0 · 小时版（友好名，推荐）" },
+        { value: "seed-asr-realtime-2.0", label: "豆包实时语音识别 2.0 · 新 Realtime JSON 协议" },
+        { value: "volc.seedasr.sauc.duration", label: "豆包流式识别 2.0 · 小时版（资源 ID）" },
+        { value: "volc.seedasr.sauc.concurrent", label: "豆包流式识别 2.0 · 并发版（资源 ID）" },
+        { value: "doubao-seed-asr-2.0-concurrent", label: "豆包流式识别 2.0 · 并发版（友好名）" },
         { value: "volc.bigasr.sauc.duration", label: "豆包流式识别 1.0 · 小时版" },
         { value: "volc.bigasr.sauc.concurrent", label: "豆包流式识别 1.0 · 并发版" }
       ],
-      endpointPlaceholder: "留空用官方默认（openspeech.bytedance.com 双向流式接口）",
+      endpointPlaceholder: "留空用官方默认（openspeech.bytedance.com 接口，按模型自动选择）",
       endpointDefault: "",
       className: "qwen-hint"
     },
@@ -219,9 +222,49 @@
       endpointPlaceholder: "留空用官方默认（ws[s]://rtasr.xfyun.cn/v1/ws）",
       endpointDefault: "",
       className: "online-hint"
+    },
+    "tencent": {
+      boxHtml: `<strong>☁️ 腾讯云 · 实时语音识别（混元 ASR 3.0 / Hy-ASR）</strong><br />Key 必须填 <strong><code>AppID:SecretId:SecretKey</code> 三段</strong>（腾讯云语音识别控制台「API 密钥管理」获取，用英文冒号连接；顺序可自动识别）。Model 填 <code>Hy-ASR</code>（混元 ASR 3.0，默认）或其它腾讯云引擎名（如 <code>16k_zh_en</code>、<code>16k_multi_lang</code>、<code>16k_zh</code>）。<br />插件自动完成 HMAC-SHA1 签名、按 200ms/6400 字节 1:1 推送，并在 4 分 30 秒处自动换新 <code>voice_id</code> 重连（Hy-ASR 单连接上限 5 分钟）。<br /><strong>只做识别、不做翻译。</strong>`,
+      modelPlaceholder: "Hy-ASR",
+      modelSuggestions: [
+        { value: "Hy-ASR", label: "Hy-ASR（混元 ASR 3.0，推荐）" },
+        { value: "16k_zh_en", label: "16k_zh_en（中英+方言大模型引擎）" },
+        { value: "16k_multi_lang", label: "16k_multi_lang（15 语种大模型引擎）" },
+        { value: "16k_zh", label: "16k_zh（中文普通话通用）" },
+        { value: "16k_en_large", label: "16k_en_large（英文大模型引擎）" },
+        { value: "16k_en", label: "16k_en（英文通用）" },
+        { value: "8k_zh", label: "8k_zh（中文电话通用）" }
+      ],
+      endpointPlaceholder: "留空用官方默认（wss://asr.cloud.tencent.com/asr/v2/<appid>）",
+      endpointDefault: "",
+      className: "qwen-hint"
+    },
+    "stepfun": {
+      boxHtml: `<strong>🌙 阶跃星辰 · StepAudio 3 ASR Max</strong><br />HTTP + SSE 接口（一次性提交一段音频、流式返回文字），Model 默认 <code>stepaudio-3-asr-max</code>（也可用 <code>stepaudio-2.5-asr</code>、<code>stepaudio-2-asr-pro</code>）。<br />插件用本地能量 VAD 自动按句切分：停顿约 0.7 秒提交一句，连续说话 15 秒强制切一次，属于「按句出字幕」（比边说边出字延迟约一句的时间）。<br /><strong>只做识别、不做翻译。</strong>`,
+      modelPlaceholder: "stepaudio-3-asr-max",
+      modelSuggestions: [
+        { value: "stepaudio-3-asr-max", label: "StepAudio 3 ASR Max（推荐）" },
+        { value: "stepaudio-2.5-asr", label: "StepAudio 2.5 ASR" },
+        { value: "stepaudio-2-asr-pro", label: "StepAudio 2 ASR Pro" }
+      ],
+      endpointPlaceholder: "https://api.stepfun.com/v1/audio/asr/sse",
+      endpointDefault: "",
+      className: "online-hint"
+    },
+    "ark": {
+      boxHtml: `<strong>🔮 火山方舟 · Seed 2.0 lite 语音转写</strong><br />用全模态理解模型 <code>doubao-seed-2-0-lite-260428</code>（Doubao-Seed-2.0-lite）的音频理解能力做转写：Responses API 流式返回文本。Key 填火山方舟控制台的 API Key（<code>Bearer</code> 鉴权）。<br />插件用本地能量 VAD 按句切分（停顿约 0.7 秒提交一句），属于「按句出字幕」；可在系统提示词里自定义输出要求（默认只转写原文、不翻译）。`,
+      modelPlaceholder: "doubao-seed-2-0-lite-260428",
+      modelSuggestions: [
+        { value: "doubao-seed-2-0-lite-260428", label: "Doubao-Seed-2.0-lite（推荐）" },
+        { value: "doubao-seed-2-0-lite-260215", label: "Doubao-Seed-2.0-lite（260215）" },
+        { value: "doubao-seed-2-1-lite-260915", label: "Doubao-Seed-2.1-lite（260915）" }
+      ],
+      endpointPlaceholder: "https://ark.cn-beijing.volces.com/api/v3/responses",
+      endpointDefault: "",
+      className: "online-hint"
     }
-  };
-  const PROVIDER_TYPE_MAP = {
+    };
+    const PROVIDER_TYPE_MAP = {
     "qwen": "qwen-realtime",
     "glm": "openai-realtime",
     "online": "openai-realtime",
@@ -233,8 +276,11 @@
     "assemblyai": "assemblyai",
     "volc": "volc-asr",
     "xfyun": "xfyun-rtasr",
+    "tencent": "tencent-asr",
+    "stepfun": "stepfun-asr",
+    "ark": "ark-seed",
     "mock": "mock"
-  };
+    };
 
   // ---- 「模型适配说明」内容 ----------------------------------------------
   // 每家一段：Key 怎么填 / Model 怎么填 / Base URL / 推荐场景 / 注意。
@@ -255,10 +301,10 @@
       title: "② 火山引擎 · 豆包流式语音识别",
       badge: "国内推荐 · 便宜快",
       key: "豆包语音控制台的 API Key（新版控制台）。插件按官方要求发 <code>X-Api-Key</code>，无需手拼签名。",
-      model: "这里要填<strong>资源 ID</strong>（不是模型名）：<code>volc.seedasr.sauc.duration</code>（2.0 小时版，推荐）、<code>volc.seedasr.sauc.concurrent</code>（2.0 并发版）、<code>volc.bigasr.sauc.duration</code>（1.0 小时版）。",
-      url: "留空即用官方双向流式地址 <code>wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async</code>。",
+      model: "两种填法：① <strong>资源 ID / 友好名</strong>（豆包流式识别 2.0 / 1.0，走二进制协议）：<code>volc.seedasr.sauc.duration</code>（2.0 小时版，推荐）、<code>volc.seedasr.sauc.concurrent</code>（2.0 并发版）、<code>doubao-seed-asr-2.0</code> / <code>doubao-seed-asr-2.0-concurrent</code>（友好名，自动映射）、<code>volc.bigasr.sauc.duration</code>（1.0 小时版）；② <strong>新版 Realtime 协议</strong>：<code>seed-asr-realtime-2.0</code>（自动切到 <code>/api/v3/speech-to-text/realtime</code> 纯 JSON 事件流）。",
+      url: "留空即按模型自动选择：资源 ID 走 <code>wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async</code>；<code>seed-asr-realtime-2.0</code> 走 <code>wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime</code>。",
       use: "中文直播 / 会议字幕，国内延迟低、按小时计费便宜；长时段直播最划算。",
-      note: "需先在控制台开通「流式语音识别」并保证该资源 ID 已授权；本适配走官方二进制协议（16kHz PCM），分句自动断句。<strong>只识别、不翻译。</strong>"
+      note: "需先在控制台开通「流式语音识别」并保证该资源已授权；二进制协议与 Realtime JSON 协议（session.create → input_audio_buffer.append → session.close）均已自动处理。<strong>只识别、不翻译。</strong>"
     },
     {
       t: "xfyun",
@@ -269,6 +315,36 @@
       url: "留空即用官方默认 <code>wss://rtasr.xfyun.cn/v1/ws</code>。",
       use: "中文会议 / 直播字幕；企业已购买讯飞额度时。",
       note: "只做听写（不翻译）；控制台需开通「实时语音转写」并配置 <strong>IP 白名单</strong>（保存后约 5 分钟生效）；超过 15 秒不推音频会被服务端断开，插件已按官方 40ms/1280 字节分帧持续推流。"
+    },
+    {
+      t: "tencent",
+      title: "⑬ 腾讯云 · 实时语音识别（混元 ASR 3.0 / Hy-ASR）",
+      badge: "混元 3.0",
+      key: "必须填 <strong><code>AppID:SecretId:SecretKey</code></strong> 三段（腾讯云语音识别控制台「API 密钥管理」获取，用英文冒号连接；顺序写乱也能自动识别）。",
+      model: "<code>Hy-ASR</code>（混元 ASR 3.0 大模型引擎，默认）、<code>16k_zh_en</code>（中英+方言大模型）、<code>16k_multi_lang</code>（15 语种大模型）、<code>16k_zh</code>、<code>16k_en_large</code>、<code>16k_en</code>、<code>8k_zh</code>。",
+      url: "留空用官方默认 <code>wss://asr.cloud.tencent.com/asr/v2/&lt;appid&gt;</code>；插件自动拼 query、做字典序 HMAC-SHA1 签名与 URL 编码。",
+      use: "已有腾讯云语音识别额度、需要混元 3.0 中英+20 方言识别效果的中文直播。",
+      note: "只做识别、不翻译；Hy-ASR 单连接上限 5 分钟、只支持 16k 单声道 PCM，插件按 200ms/6400 字节 1:1 推送，并在 4 分 30 秒自动换新 <code>voice_id</code> 重连；暂停推流超过 15 秒服务端会报 4008 并自动重连；每次重连都会生成新的 <code>voice_id</code>。"
+    },
+    {
+      t: "stepfun",
+      title: "⑭ 阶跃星辰 · StepAudio 3 ASR Max",
+      badge: "高精度 · 按句",
+      key: "阶跃星辰开放平台的 API Key（<code>Bearer</code> 鉴权）。",
+      model: "<code>stepaudio-3-asr-max</code>（推荐，官方 SSE 支持列表里只有带 <code>-max</code> 的版本）、<code>stepaudio-2.5-asr</code>、<code>stepaudio-2-asr-pro</code>。",
+      url: "<code>https://api.stepfun.com/v1/audio/asr/sse</code>（POST，HTTP+SSE，不是 WebSocket）。",
+      use: "对识别准确率要求高、可接受「一句说完再出字幕」的中文 / 方言 / 中英混说直播。",
+      note: "该接口是一次性提交音频 + SSE 流式返回文字，没有双向 WebSocket 流；插件自动用本地能量 VAD 按句切分（停顿约 0.7 秒提交一句，连续说话 15 秒强制切一次），延迟约一句话时长。<strong>只识别、不翻译。</strong>"
+    },
+    {
+      t: "ark",
+      title: "⑮ 火山方舟 · Seed 2.0 lite 语音转写",
+      badge: "全模态音频理解",
+      key: "火山方舟控制台的 API Key（<code>Authorization: Bearer</code>）。",
+      model: "<code>doubao-seed-2-0-lite-260428</code>（Doubao-Seed-2.0-lite，配合音频理解做转写，默认）、<code>doubao-seed-2-0-lite-260215</code>、<code>doubao-seed-2-1-lite-260915</code>。",
+      url: "<code>https://ark.cn-beijing.volces.com/api/v3/responses</code>（Responses API，流式 SSE）。",
+      use: "想用豆包 Seed 2.0 lite 全模态模型做转写，或需要在提示词里附加自定义输出要求（去口癖、整理格式等）的场景。",
+      note: "模型是通用全模态模型而非专用流式 ASR：插件按句切分后把每句 WAV 以 data URL 提交并流式显示返回文本，延迟约一句话时长（提示词默认只转写不翻译，可在系统提示词中修改）；按 token 计费。"
     },
     {
       t: "glm",
@@ -388,7 +464,7 @@
         <h4>30 秒选择指南</h4>
         <ul class="guide-points">
           <li><b>外语直播 → 中文字幕</b>：通义 <code>qwen3.8-livetranslate-flash-realtime</code>（首选）→ Gemini <code>gemini-3.5-live-translate-preview</code> → OpenAI 翻译/听录模型。</li>
-          <li><b>中文直播 → 中文字幕</b>：火山豆包流式识别（便宜快）→ 通义 <code>qwen3-asr-flash-realtime</code> → 本地 FunASR（免费）。</li>
+          <li><b>中文直播 → 中文字幕</b>：火山豆包流式识别 2.0（便宜快）→ 腾讯云混元 <code>Hy-ASR</code>（方言强）→ 阶跃 <code>stepaudio-3-asr-max</code>（高精度）→ 通义 <code>qwen3-asr-flash-realtime</code> → 本地 FunASR（免费）。</li>
           <li><b>英文直播 → 英文字幕</b>：Deepgram <code>nova-3</code> / AssemblyAI，价格低、延迟低。</li>
           <li><b>完全离线 / 数据不出本机</b>：本地 FunASR，或自建 OpenAI-Realtime 兼容网关。</li>
           <li><b>首次配置先试水</b>：选「模拟模式」，确认叠加层与字幕样式没问题再换真模型。</li>
@@ -399,7 +475,7 @@
         <h4>暂不支持 / 不适用的服务</h4>
         <ul class="guide-points">
           <li><b>MiniMax、Kimi（Moonshot）、Claude</b>：目前没有开放的实时双向语音接口。</li>
-          <li><b>腾讯云、百度</b>：协议较重（自定义签名 + 加密载荷），暂未适配，需要的话可以再补。</li>
+          <li><b>百度</b>：协议较重，暂未适配，需要的话可以再补。</li>
           <li><b>纯文本 / 纯 TTS / HTTP 上传式 ASR</b>（如 whisper API、filetrans、paraformer 录音文件）：不是实时流，做不出「边说边出」字幕。</li>
           <li><b>可能后续加</b>：Soniox、Gladia、Speechmatics、ElevenLabs Scribe（协议简单，待实测）。</li>
         </ul>
@@ -458,6 +534,9 @@
     if (cfg.llm.provider === "assemblyai") return "assemblyai";
     if (cfg.llm.provider === "volc-asr") return "volc";
     if (cfg.llm.provider === "xfyun-rtasr") return "xfyun";
+    if (cfg.llm.provider === "tencent-asr") return "tencent";
+    if (cfg.llm.provider === "stepfun-asr") return "stepfun";
+    if (cfg.llm.provider === "ark-seed") return "ark";
     if (cfg.llm.provider === "openai-realtime") {
       const ep = cfg.llm.endpoint || "";
       if (ep.includes("bigmodel.cn")) return "glm";
@@ -1065,7 +1144,7 @@
         if (!/^ws?:/i.test(ep)) { toast("本机 API 地址必须是 ws:// 开头", "error"); return; }
       }
       // 新增的云服务 / 流式转写厂商：地址必须是 WebSocket 形式。
-      if (["azure", "gemini", "deepgram", "assemblyai", "volc", "xfyun"].includes(providerType)) {
+      if (["azure", "gemini", "deepgram", "assemblyai", "volc", "xfyun", "tencent"].includes(providerType)) {
         const ep = (patch.llm.endpoint || "").trim();
         if (ep && !/^wss?:/i.test(ep)) {
           toast("Base URL 必须是 WebSocket 地址（wss:// 开头）", "error");
@@ -1075,6 +1154,18 @@
           toast("Azure 请整条粘贴 WebSocket 地址（含 api-version / deployment）", "error");
           return;
         }
+      }
+      // HTTP + SSE 类厂商（阶跃 StepAudio / 火山方舟 Seed）：地址必须是 http(s)://。
+      if (["stepfun", "ark"].includes(providerType)) {
+        const ep = (patch.llm.endpoint || "").trim();
+        if (ep && !/^https?:/i.test(ep)) {
+          toast("Base URL 必须是 HTTP 地址（https:// 开头）", "error");
+          return;
+        }
+      }
+      if (providerType === "tencent" && !/^[^:]+:[^:]+:[^:]+$/.test(key)) {
+        toast("腾讯云 Key 需填 `AppID:SecretId:SecretKey` 三段（英文冒号连接）", "error");
+        return;
       }
 
       btn.disabled = true;

@@ -36,7 +36,7 @@
 | `audio.rs` | 跨平台 PCM 环回采集（Windows WASAPI / macOS CoreAudio+SCK / Linux PulseAudio） |
 | `vad.rs` | 能量 + 频谱平坦度的静音 / 音乐检测 |
 | `lang.rs` | Unicode 区间判断的中 / 英 / 日 / 韩语言检测 |
-| `llm.rs` | `LlmProvider` trait + Qwen / OpenAI / Mock 实现 |
+| `llm.rs` | `LlmProvider` trait + Qwen / OpenAI / Gemini / Deepgram / AssemblyAI / 火山豆包 / 火山方舟 Seed / 腾讯云 Hy-ASR / 阶跃 StepAudio / 讯飞 / FunASR / Mock 实现 |
 | `subtitle.rs` | 字幕事件聚合 + 广播（partial / final / cleared） |
 | `pipeline.rs` | 音频 → VAD → LLM 流水线 + 故障重启 |
 | `server.rs` | axum HTTP / WS 路由：API、admin、overlay、ws/subtitles |

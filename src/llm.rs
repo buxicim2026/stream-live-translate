@@ -62,6 +62,12 @@ pub fn build(cfg: &LlmConfig) -> Result<Arc<dyn LlmProvider>> {
         // 国内厂商
         "volc-asr" => Ok(Arc::new(volc::VolcAsr::new(cfg.clone())?)),
         "xfyun-rtasr" => Ok(Arc::new(xfyun::XfRtasr::new(cfg.clone())?)),
+        // 腾讯云实时语音识别（混元 ASR 3.0 / Hy-ASR 大模型引擎）
+        "tencent-asr" => Ok(Arc::new(tencent::TencentAsr::new(cfg.clone())?)),
+        // 阶跃星辰 StepAudio 3 ASR Max（HTTP + SSE，按句提交）
+        "stepfun-asr" => Ok(Arc::new(stepfun::StepFunAsr::new(cfg.clone())?)),
+        // 火山方舟 Seed 2.0 lite（全模态音频理解转写，Responses API 流式）
+        "ark-seed" => Ok(Arc::new(ark_seed::ArkSeed::new(cfg.clone())?)),
         "mock" => Ok(Arc::new(mock::MockProvider::new(cfg.clone())?) as Arc<dyn LlmProvider>),
         other => Err(anyhow!("unknown LLM provider `{other}`")),
     }
@@ -105,6 +111,172 @@ fn with_query_params(url: &str, params: &[(&str, &str)]) -> String {
         out.push_str(v);
     }
     out
+}
+
+/// RFC 3986 percent-encoding (used by the Tencent Cloud ASR signature).
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Raw little-endian bytes of mono 16-bit PCM samples.
+fn pcm_to_bytes(samples: &[i16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
+}
+
+/// Wrap raw 16-bit mono PCM in a RIFF/WAVE header (audio-understanding HTTP
+/// APIs detect the container from this header / MIME type).
+fn pcm16_to_wav(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Cut a continuous 16 kHz PCM stream into utterances for HTTP/SSE based
+/// recognisers (Ark Seed 2.0 lite / StepAudio 3 ASR Max): buffer while there
+/// is speech energy and flush after `silence_ms` of silence, or when
+/// `max_ms` is reached during continuous speech. Ends when `audio_rx` closes.
+fn spawn_utterance_packer(
+    mut audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    out: tokio::sync::mpsc::Sender<Vec<i16>>,
+    silence_ms: u32,
+    max_ms: u32,
+) -> tokio::task::JoinHandle<()> {
+    const RATE: u32 = 16_000;
+    const PREROLL_FRAMES: usize = 15; // ~300 ms of leading context
+    tokio::spawn(async move {
+        let mut pre: Vec<Vec<i16>> = Vec::new();
+        let mut buf: Vec<i16> = Vec::new();
+        let mut buf_ms: u32 = 0;
+        let mut voiced_ms: u32 = 0;
+        let mut silent_ms: u32 = 0;
+        let mut in_speech = false;
+        loop {
+            let chunk = match audio_rx.recv().await {
+                Some(c) => c,
+                None => break,
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let ms = (chunk.len() as u32 * 1000 / RATE).max(1);
+            let voiced = crate::vad::rms(&chunk) >= 0.008;
+            if !in_speech {
+                pre.push(chunk);
+                if pre.len() > PREROLL_FRAMES {
+                    pre.remove(0);
+                }
+                if voiced {
+                    in_speech = true;
+                    buf.clear();
+                    buf_ms = 0;
+                    for p in pre.drain(..) {
+                        buf_ms += (p.len() as u32 * 1000 / RATE).max(1);
+                        buf.extend_from_slice(&p);
+                    }
+                    voiced_ms = ms;
+                    silent_ms = 0;
+                }
+                continue;
+            }
+            buf.extend_from_slice(&chunk);
+            buf_ms += ms;
+            if voiced {
+                voiced_ms += ms;
+                silent_ms = 0;
+            } else {
+                silent_ms += ms;
+            }
+            let flush = silent_ms >= silence_ms || buf_ms >= max_ms;
+            if !in_speech || !flush {
+                continue;
+            }
+            let seg = if voiced_ms >= 160 {
+                std::mem::take(&mut buf)
+            } else {
+                buf.clear();
+                Vec::new()
+            };
+            in_speech = false;
+            pre.clear();
+            buf_ms = 0;
+            voiced_ms = 0;
+            silent_ms = 0;
+            if !seg.is_empty() && out.send(seg).await.is_err() {
+                return;
+            }
+        }
+        if !buf.is_empty() && voiced_ms >= 160 {
+            let _ = out.send(buf).await;
+        }
+    })
+}
+
+/// Read a `text/event-stream` response, invoking `on_event` for every JSON
+/// `data:` payload. `on_event` returns `Ok(true)` to keep reading or
+/// `Ok(false)` to stop (terminal event already handled).
+async fn read_sse_events<F>(resp: reqwest::Response, mut on_event: F) -> Result<()>
+where
+    F: FnMut(&serde_json::Value) -> Result<bool>,
+{
+    use futures::StreamExt;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("读取 SSE 流失败")?;
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = buf.drain(..=pos).collect();
+            while line.last().map_or(false, |&b| b == b'\n' || b == b'\r') {
+                line.pop();
+            }
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            if data == "[DONE]" {
+                return Ok(());
+            }
+            match serde_json::from_str::<serde_json::Value>(data) {
+                Ok(v) => {
+                    if !on_event(&v)? {
+                        return Ok(());
+                    }
+                }
+                Err(_) => debug!(payload = %data, "unparsed SSE data"),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Unwrap a realtime WebSocket handshake failure into a human-readable
@@ -1906,11 +2078,16 @@ pub mod assemblyai {
 pub mod volc {
     use super::*;
     use std::io::{Read, Write};
+    use std::time::Duration;
 
     const DEFAULT_ENDPOINT: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
-    /// 2.0 小时版（推荐）。Model 字段填 `volc.` 开头的资源 ID 可覆盖，
-    /// 例如 volc.seedasr.sauc.concurrent（并发版）/ volc.bigasr.sauc.duration（1.0）。
+    /// 豆包语音新版 Realtime 事件协议（纯 JSON 文本帧）端点。
+    const REALTIME_JSON_ENDPOINT: &str = "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime";
+    /// 2.0 小时版（推荐）。Model 字段填 `volc.` 开头的资源 ID 或友好模型名
+    /// （doubao-seed-asr-2.0 / doubao-seed-asr-2.0-concurrent 等）会自动映射。
     const DEFAULT_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
+    /// 新版 Realtime JSON 协议的默认模型名。
+    const DEFAULT_REALTIME_MODEL: &str = "seed-asr-realtime-2.0";
 
     // 4 字节头：版本+头长 / 类型+flags / 序列化+压缩 / 保留
     const PROTO: u8 = 0x11;
@@ -1967,28 +2144,237 @@ pub mod volc {
         endpoint: String,
     }
 
+    /// 把友好模型名映射成豆包语音的 `X-Api-Resource-Id`；也兼容直接填
+    /// 资源 ID（`volc.` 开头）。
+    ///   * doubao-seed-asr-2.0 / seed-asr-2.0        -> volc.seedasr.sauc.duration（2.0 小时版）
+    ///   * doubao-seed-asr-2.0-concurrent / …并发    -> volc.seedasr.sauc.concurrent（2.0 并发版）
+    ///   * doubao-bigasr-1.0 / …-1.0                -> volc.bigasr.sauc.duration（1.0 小时版）
+    pub fn resource_id_for(model: &str) -> String {
+        let m = model.trim();
+        let lc = m.to_lowercase();
+        if m.starts_with("volc.") {
+            return m.to_string();
+        }
+        let concurrent = lc.contains("concurrent") || lc.contains("并发");
+        let legacy = lc.contains("1.0")
+            || lc.contains("1-0")
+            || lc.contains("bigasr")
+            || lc.contains("v1");
+        match (legacy, concurrent) {
+            (true, false) => "volc.bigasr.sauc.duration".to_string(),
+            (true, true) => "volc.bigasr.sauc.concurrent".to_string(),
+            (false, true) => "volc.seedasr.sauc.concurrent".to_string(),
+            (false, false) => DEFAULT_RESOURCE_ID.to_string(),
+        }
+    }
+
+    /// 是否走豆包语音新版 Realtime 事件协议（纯 JSON 文本帧）。
+    /// 模型名带 `realtime`（如 seed-asr-realtime-2.0）或端点指向
+    /// `/api/v3/speech-to-text/realtime` 时启用。
+    fn is_realtime_json(model: &str, endpoint: Option<&str>) -> bool {
+        let lc = model.trim().to_lowercase();
+        lc.contains("realtime")
+            || endpoint.map_or(false, |e| e.contains("/speech-to-text/realtime"))
+    }
+
     impl VolcAsr {
         pub fn new(cfg: LlmConfig) -> Result<Self> {
-            let endpoint = cfg
+            let user_ep = cfg
                 .endpoint
                 .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+                .filter(|s| !s.trim().is_empty());
             if cfg.api_key.trim().is_empty() {
                 return Err(anyhow!(
                     "火山引擎 API Key 为空：请在管理面板填写豆包语音控制台的 API Key"
                 ));
             }
+            let realtime_json = is_realtime_json(&cfg.model, user_ep.as_deref());
+            let endpoint = user_ep.unwrap_or_else(|| {
+                if realtime_json {
+                    REALTIME_JSON_ENDPOINT.to_string()
+                } else {
+                    DEFAULT_ENDPOINT.to_string()
+                }
+            });
             Ok(Self { cfg, endpoint })
         }
 
+        fn use_realtime_json(&self) -> bool {
+            self.endpoint.contains("/speech-to-text/realtime")
+                || is_realtime_json(&self.cfg.model, None)
+        }
+
         fn resource_id(&self) -> String {
+            resource_id_for(&self.cfg.model)
+        }
+
+        fn realtime_model(&self) -> String {
             let m = self.cfg.model.trim();
-            if m.starts_with("volc.") {
+            let lc = m.to_lowercase();
+            if lc.starts_with("seed-asr-realtime") {
                 m.to_string()
             } else {
-                DEFAULT_RESOURCE_ID.to_string()
+                DEFAULT_REALTIME_MODEL.to_string()
             }
+        }
+
+        /// 豆包语音新版 Realtime 事件协议：
+        ///   connect -> session.create -> wait session.created ->
+        ///   input_audio_buffer.append (base64 PCM16 JSON) -> session.close ->
+        ///   wait session.closed
+        async fn run_realtime_json(
+            self: &Arc<Self>,
+            mut audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+            sink: SubtitleSink,
+        ) -> Result<()> {
+            let mut req = self.endpoint.clone().into_client_request()?;
+            {
+                let h = req.headers_mut();
+                h.insert(
+                    "X-Api-Key",
+                    http::HeaderValue::from_str(self.cfg.api_key.trim())?,
+                );
+            }
+            let (ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .map_err(|e| ws_connect_error(e, "连接豆包实时语音识别（Realtime 协议）"))?;
+            let (mut write_half, mut read_half) = ws.split();
+
+            let model = self.realtime_model();
+            let create = serde_json::json!({
+                "type": "session.create",
+                "event_id": uuid::Uuid::new_v4().to_string(),
+                "session": {
+                    "type": "transcription",
+                    "audio": {
+                        "input": {
+                            "format": { "type": "pcm", "rate": 16000 },
+                            "transcription": { "model": model, "delay": "high" },
+                            "turn_detection": { "type": "server_vad", "silence_duration_ms": 800 }
+                        }
+                    }
+                }
+            });
+            write_half
+                .send(Message::Text(create.to_string().into()))
+                .await?;
+
+            // 必须等 session.created 之后再开始上传音频。
+            let wait_created = async {
+                while let Some(msg) = read_half.next().await {
+                    let msg = msg.map_err(|e| anyhow!("豆包实时识别读取失败：{e}"))?;
+                    let Message::Text(t) = msg else { continue };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
+                        continue;
+                    };
+                    match v.get("type").and_then(|s| s.as_str()).unwrap_or("") {
+                        "session.created" => return Ok::<(), anyhow::Error>(()),
+                        "error" | "session.failed" => {
+                            return Err(anyhow!(
+                                "豆包实时识别会话创建失败：{}",
+                                v.get("error").cloned().unwrap_or(v)
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                Err(anyhow!("豆包实时识别连接在 session.created 前关闭"))
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait_created)
+                .await
+                .map_err(|_| anyhow!("等待豆包实时识别 session.created 超时"))??;
+            info!(model = %model, endpoint = %self.endpoint, "豆包实时语音识别（Realtime 协议）会话已建立");
+
+            let read = {
+                let sink = sink.clone();
+                async move {
+                    let mut pending = String::new();
+                    while let Some(msg) = read_half.next().await {
+                        let Ok(msg) = msg else { break };
+                        let text = match msg {
+                            Message::Text(t) => t.to_string(),
+                            Message::Close(_) => break,
+                            _ => continue,
+                        };
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                            continue;
+                        };
+                        match v.get("type").and_then(|s| s.as_str()).unwrap_or("") {
+                            "conversation.item.input_audio_transcription.partial" => {
+                                if let Some(t) =
+                                    v.get("partial_transcript").and_then(|s| s.as_str())
+                                {
+                                    push_cumulative(t, &sink, &mut pending);
+                                }
+                            }
+                            "conversation.item.input_audio_transcription.completed" => {
+                                let t = v
+                                    .get("transcript")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if !t.is_empty() {
+                                    sink.push(SubtitleEvent::Final(t.to_string()));
+                                }
+                                pending.clear();
+                            }
+                            "error" => warn!(payload = %text, "豆包实时识别返回 error 事件"),
+                            "session.failed" => {
+                                warn!(payload = %text, "豆包实时识别 session.failed");
+                                break;
+                            }
+                            "session.closed" => break,
+                            _ => {}
+                        }
+                    }
+                }
+            };
+
+            let write = async move {
+                let mut seq: u64 = 0;
+                while let Some(chunk) = audio_rx.recv().await {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let bytes = pcm_to_bytes(&chunk);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    seq += 1;
+                    let msg = serde_json::json!({
+                        "type": "input_audio_buffer.append",
+                        "event_id": format!("evt_{seq}"),
+                        "audio": b64
+                    });
+                    if write_half
+                        .send(Message::Text(msg.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let close = serde_json::json!({
+                    "type": "session.close",
+                    "event_id": format!("close_{seq}")
+                });
+                let _ = write_half
+                    .send(Message::Text(close.to_string().into()))
+                    .await;
+                let _ = write_half.flush().await;
+            };
+
+            let mut read_task = tokio::spawn(read);
+            let mut write_task = tokio::spawn(write);
+            tokio::select! {
+                _ = &mut read_task => {
+                    write_task.abort();
+                }
+                _ = &mut write_task => {
+                    // 音频输入结束：等服务端把尾句结果发完（session.closed）
+                    // 再断开，避免丢失最后一句字幕。
+                    let _ = tokio::time::timeout(Duration::from_secs(4), &mut read_task).await;
+                }
+            }
+            Ok(())
         }
     }
 
@@ -2000,9 +2386,13 @@ pub mod volc {
 
         async fn run(
             self: Arc<Self>,
-            mut audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+            audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
             sink: SubtitleSink,
         ) -> Result<()> {
+            if self.use_realtime_json() {
+                return self.run_realtime_json(audio_rx, sink).await;
+            }
+            let mut audio_rx = audio_rx;
             let mut req = self.endpoint.clone().into_client_request()?;
             let rid = uuid::Uuid::new_v4().to_string();
             let cid = uuid::Uuid::new_v4().to_string();
@@ -2362,10 +2752,672 @@ pub mod xfyun {
     }
 }
 
+// ---------- 腾讯云 · 实时语音识别（混元 ASR 3.0 / Hy-ASR） ----------
+
+pub mod tencent {
+    use super::*;
+    use hmac::{Hmac, Mac};
+    use sha1::Sha1;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    const DEFAULT_ENDPOINT: &str = "wss://asr.cloud.tencent.com/asr/v2";
+    /// 混元 ASR 3.0 大模型引擎（16k 单声道 PCM，单连接 ≤ 5 分钟）。
+    const DEFAULT_ENGINE: &str = "Hy-ASR";
+    /// 单连接最长识别时长（官方限制 5 分钟），提前 30 秒无缝重连。
+    const SESSION_MAX: Duration = Duration::from_secs(270);
+    /// 官方建议每包 200ms / 16k PCM 6400 字节，按 1:1 实时率发送。
+    const CHUNK_BYTES: usize = 6400;
+
+    pub struct TencentAsr {
+        cfg: LlmConfig,
+        endpoint: String,
+        appid: String,
+        secret_id: String,
+        secret_key: String,
+    }
+
+    /// 解析凭据：`AppID:SecretId:SecretKey`（顺序可乱，自动按格式识别：
+    /// 纯数字段为 AppID，`AKID` 开头为 SecretId，剩下的是 SecretKey）。
+    fn parse_credentials(raw: &str) -> Result<(String, String, String)> {
+        let parts: Vec<&str> = raw
+            .trim()
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() != 3 {
+            return Err(anyhow!(
+                "腾讯云实时语音识别需要 `AppID:SecretId:SecretKey` 三段，用英文冒号连接（在腾讯云语音识别控制台「API 密钥管理」获取）"
+            ));
+        }
+        let appid = parts
+            .iter()
+            .copied()
+            .find(|p| p.chars().all(|c| c.is_ascii_digit()))
+            .ok_or_else(|| {
+                anyhow!("腾讯云凭据里没有找到纯数字的 AppID（格式：AppID:SecretId:SecretKey）")
+            })?;
+        let secret_id = parts
+            .iter()
+            .copied()
+            .find(|p| p.to_uppercase().starts_with("AKID"))
+            .or_else(|| parts.iter().copied().find(|p| *p != appid))
+            .ok_or_else(|| anyhow!("腾讯云凭据里没有找到 SecretId"))?;
+        let secret_key = parts
+            .iter()
+            .copied()
+            .find(|p| *p != appid && *p != secret_id)
+            .ok_or_else(|| anyhow!("腾讯云凭据里没有找到 SecretKey"))?;
+        Ok((
+            appid.to_string(),
+            secret_id.to_string(),
+            secret_key.to_string(),
+        ))
+    }
+
+    /// 模型字段填 `engine_model_type`；留空或简写 `hy / hy-asr / hy-asr-3.0`
+    /// 时用混元 3.0 默认引擎 `Hy-ASR`，其它腾讯云引擎名（如 16k_zh、16k_zh_en、
+    /// 16k_multi_lang）原样透传。
+    fn engine_for(model: &str) -> String {
+        let m = model.trim();
+        if m.is_empty() {
+            return DEFAULT_ENGINE.to_string();
+        }
+        let lc = m.to_lowercase().replace(' ', "-");
+        match lc.as_str() {
+            "hy" | "hy-asr" | "hy-asr-3.0" | "hy-asr-3" | "hy-asr-3.0-preview" => {
+                // 预览版名称已改名：统一用新版 Hy-ASR 3.0 引擎名。
+                DEFAULT_ENGINE.to_string()
+            }
+            _ => m.to_string(),
+        }
+    }
+
+    fn error_hint(code: i64) -> &'static str {
+        match code {
+            4000 => "（发送音频过快，需 ≤1 倍实时率）",
+            4001 => "（参数不合法）",
+            4002 => "（签名/鉴权失败：请检查 SecretId/SecretKey/AppID 是否正确，timestamp 是否与当前时间一致）",
+            4003 => "（AppID 未开通实时语音识别服务）",
+            4004 => "（资源包耗尽）",
+            4005 => "（账户欠费）",
+            4006 => "（并发超限）",
+            4007 => "（音频解码失败）",
+            4008 => "（超过 15 秒未发送音频，可能是直播源已暂停/不可见）",
+            4010 => "（未知文本消息）",
+            5000 | 5001 | 5002 => "（服务端偶发错误，将自动重连）",
+            6001 => "（境外调用：请关闭代理或前往国际站开通）",
+            _ => "",
+        }
+    }
+
+    impl TencentAsr {
+        pub fn new(cfg: LlmConfig) -> Result<Self> {
+            if cfg.api_key.trim().is_empty() {
+                return Err(anyhow!(
+                    "腾讯云 API 凭据为空：请填 `AppID:SecretId:SecretKey`（英文冒号连接）"
+                ));
+            }
+            let (appid, secret_id, secret_key) = parse_credentials(&cfg.api_key)?;
+            let endpoint = cfg
+                .endpoint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+            Ok(Self {
+                cfg,
+                endpoint,
+                appid,
+                secret_id,
+                secret_key,
+            })
+        }
+
+        /// 拼带签名的握手 URL：
+        ///   签名原文 = host + path + "?" + 除 signature 外参数按字典序拼接（不 urlencode）
+        ///   signature = urlencode(Base64(HMAC-SHA1(SecretKey, 签名原文)))
+        fn signed_url(&self, voice_id: &str) -> String {
+            let mut base = self.endpoint.trim().trim_end_matches('/').to_string();
+            let appid = self.appid.as_str();
+            if base.contains("{appid}") {
+                base = base.replace("{appid}", appid);
+            } else if !base.ends_with(&format!("/{appid}")) {
+                base = format!("{base}/{appid}");
+            }
+            let ts = chrono::Utc::now().timestamp();
+            let params: BTreeMap<&str, String> = BTreeMap::from([
+                ("engine_model_type", engine_for(&self.cfg.model)),
+                ("expired", (ts + 3600).to_string()),
+                ("needvad", "1".to_string()),
+                ("nonce", ts.to_string()),
+                ("secretid", self.secret_id.clone()),
+                ("timestamp", ts.to_string()),
+                ("voice_format", "1".to_string()),
+                ("voice_id", voice_id.to_string()),
+            ]);
+            let query = params
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let host_path = base
+                .strip_prefix("wss://")
+                .or_else(|| base.strip_prefix("ws://"))
+                .unwrap_or(&base)
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let sign_str = format!("{host_path}?{query}");
+            let mut mac = Hmac::<Sha1>::new_from_slice(self.secret_key.as_bytes())
+                .expect("HMAC-SHA1 accepts any key length");
+            mac.update(sign_str.as_bytes());
+            let sig =
+                base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+            format!("{base}?{query}&signature={}", percent_encode(&sig))
+        }
+
+        async fn run_session(
+            &self,
+            audio_rx: &mut tokio::sync::mpsc::Receiver<Vec<i16>>,
+            sink: &SubtitleSink,
+        ) -> Result<SessionEnd> {
+            let voice_id = uuid::Uuid::new_v4().to_string();
+            let url = self.signed_url(&voice_id);
+            let req = url.into_client_request()?;
+            let (ws, _) = tokio_tungstenite::connect_async(req)
+                .await
+                .map_err(|e| ws_connect_error(e, "连接腾讯云实时语音识别"))?;
+            let (mut write_half, mut read_half) = ws.split();
+            info!(
+                voice_id = %voice_id,
+                engine = %engine_for(&self.cfg.model),
+                "腾讯云实时语音识别会话已建立"
+            );
+
+            let mut buf: Vec<u8> = Vec::with_capacity(CHUNK_BYTES);
+            let mut pending = String::new();
+            let mut audio_ended = false;
+            let mut draining = false; // 已发 {"type":"end"}，等待 final=1
+            let rotate = tokio::time::sleep(SESSION_MAX);
+            let drain = tokio::time::sleep(Duration::from_secs(3));
+            tokio::pin!(rotate);
+            tokio::pin!(drain);
+
+            loop {
+                tokio::select! {
+                    msg = read_half.next() => {
+                        let Some(msg) = msg else {
+                            return Ok(if audio_ended { SessionEnd::AudioEnded } else { SessionEnd::Rotate });
+                        };
+                        let msg = msg.map_err(|e| anyhow!("腾讯云实时语音识别连接中断：{e}"))?;
+                        match msg {
+                            Message::Text(t) => {
+                                let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else {
+                                    debug!(payload = %t, "unparsed tencent message");
+                                    continue;
+                                };
+                                let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                                if code != 0 {
+                                    let message = v.get("message").and_then(|s| s.as_str()).unwrap_or("");
+                                    return Err(anyhow!(
+                                        "腾讯云实时语音识别错误 code={code}：{message}{}",
+                                        error_hint(code)
+                                    ));
+                                }
+                                if let Some(r) = v.get("result") {
+                                    apply_tencent(r, sink, &mut pending);
+                                }
+                                if v.get("final").and_then(|f| f.as_i64()).unwrap_or(0) == 1 {
+                                    if !pending.trim().is_empty() {
+                                        sink.push(SubtitleEvent::Final(pending.trim().to_string()));
+                                        pending.clear();
+                                    }
+                                    return Ok(if audio_ended { SessionEnd::AudioEnded } else { SessionEnd::Rotate });
+                                }
+                            }
+                            Message::Close(_) => {
+                                return Ok(if audio_ended { SessionEnd::AudioEnded } else { SessionEnd::Rotate });
+                            }
+                            _ => {}
+                        }
+                    }
+                    chunk = audio_rx.recv(), if !audio_ended && !draining => {
+                        match chunk {
+                            Some(frame) => {
+                                if frame.is_empty() {
+                                    continue;
+                                }
+                                buf.extend_from_slice(&pcm_to_bytes(&frame));
+                                while buf.len() >= CHUNK_BYTES {
+                                    let packet: Vec<u8> = buf.drain(..CHUNK_BYTES).collect();
+                                    if write_half
+                                        .send(Message::Binary(packet.into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return Ok(SessionEnd::Rotate);
+                                    }
+                                }
+                            }
+                            None => {
+                                audio_ended = true;
+                                if !buf.is_empty() {
+                                    let rest = std::mem::take(&mut buf);
+                                    let _ = write_half.send(Message::Binary(rest.into())).await;
+                                }
+                                let _ = write_half
+                                    .send(Message::Text(r#"{"type":"end"}"#.to_string().into()))
+                                    .await;
+                                draining = true;
+                                drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(3));
+                            }
+                        }
+                    }
+                    _ = &mut rotate, if !draining => {
+                        // 单连接到达 5 分钟上限前主动收尾并准备重连。
+                        if !buf.is_empty() {
+                            let rest = std::mem::take(&mut buf);
+                            let _ = write_half.send(Message::Binary(rest.into())).await;
+                        }
+                        let _ = write_half
+                            .send(Message::Text(r#"{"type":"end"}"#.to_string().into()))
+                            .await;
+                        draining = true;
+                        drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(3));
+                    }
+                    _ = &mut drain, if draining => {
+                        return Ok(if audio_ended { SessionEnd::AudioEnded } else { SessionEnd::Rotate });
+                    }
+                }
+            }
+        }
+    }
+
+    enum SessionEnd {
+        AudioEnded,
+        Rotate,
+    }
+
+    #[async_trait]
+    impl LlmProvider for TencentAsr {
+        fn name(&self) -> &'static str {
+            "tencent-asr"
+        }
+
+        async fn run(
+            self: Arc<Self>,
+            mut audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+            sink: SubtitleSink,
+        ) -> Result<()> {
+            // Hy-ASR 官方限制单次连接 ≤ 5 分钟：长直播在 4分30秒 处优雅收尾
+            // 并换新 voice_id 重连，音频通道不断，字幕连续。
+            loop {
+                match self.run_session(&mut audio_rx, &sink).await? {
+                    SessionEnd::AudioEnded => return Ok(()),
+                    SessionEnd::Rotate => {
+                        info!("腾讯云实时语音识别会话到达 4分30秒，自动换新 voice_id 重连");
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 解析 result：slice_type 0=一段话开始 / 1=识别中（非稳态，持续修正）/
+    /// 2=一段话结束（稳态最终文本）。
+    fn apply_tencent(r: &serde_json::Value, sink: &SubtitleSink, pending: &mut String) {
+        let slice_type = r.get("slice_type").and_then(|v| v.as_i64()).unwrap_or(1);
+        let text = r
+            .get("voice_text_str")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if text.trim().is_empty() {
+            return;
+        }
+        if slice_type == 2 {
+            let t = text.trim().to_string();
+            sink.push(SubtitleEvent::Final(t));
+            pending.clear();
+        } else {
+            push_cumulative(text, sink, pending);
+        }
+    }
+}
+
+// ---------- 阶跃星辰 · StepAudio 3 ASR Max（HTTP + SSE，按句提交） ----------
+
+pub mod stepfun {
+    use super::*;
+    use std::time::Duration;
+
+    const DEFAULT_ENDPOINT: &str = "https://api.stepfun.com/v1/audio/asr/sse";
+    const DEFAULT_MODEL: &str = "stepaudio-3-asr-max";
+    /// 句子切分：停顿 700ms 视为一句结束；连续说话 15 秒强制切一次。
+    const SEG_SILENCE_MS: u32 = 700;
+    const SEG_MAX_MS: u32 = 15_000;
+
+    pub struct StepFunAsr {
+        cfg: LlmConfig,
+        endpoint: String,
+    }
+
+    impl StepFunAsr {
+        pub fn new(cfg: LlmConfig) -> Result<Self> {
+            if cfg.api_key.trim().is_empty() {
+                return Err(anyhow!("阶跃星辰 API Key 为空：请在管理面板填写"));
+            }
+            let endpoint = cfg
+                .endpoint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+            Ok(Self { cfg, endpoint })
+        }
+
+        fn model(&self) -> String {
+            let m = self.cfg.model.trim();
+            if m.is_empty() {
+                DEFAULT_MODEL.to_string()
+            } else {
+                m.to_string()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for StepFunAsr {
+        fn name(&self) -> &'static str {
+            "stepfun-asr"
+        }
+
+        async fn run(
+            self: Arc<Self>,
+            audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+            sink: SubtitleSink,
+        ) -> Result<()> {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .context("初始化 HTTP 客户端失败")?;
+            let (seg_tx, mut seg_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(4);
+            let packer = spawn_utterance_packer(audio_rx, seg_tx, SEG_SILENCE_MS, SEG_MAX_MS);
+            let model = self.model();
+
+            while let Some(seg) = seg_rx.recv().await {
+                let pcm = pcm_to_bytes(&seg);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&pcm);
+                let body = serde_json::json!({
+                    "audio": {
+                        "data": b64,
+                        "input": {
+                            "transcription": {
+                                "model": model,
+                                "enable_itn": true,
+                                "enable_timestamp": false
+                            },
+                            "format": {
+                                "type": "pcm",
+                                "codec": "pcm_s16le",
+                                "rate": 16000,
+                                "bits": 16,
+                                "channel": 1
+                            }
+                        }
+                    }
+                });
+                let resp = client
+                    .post(&self.endpoint)
+                    .bearer_auth(self.cfg.api_key.trim())
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("请求阶跃星辰 StepAudio ASR 失败")?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let txt = resp.text().await.unwrap_or_default();
+                    let brief: String = txt.chars().take(300).collect();
+                    return Err(anyhow!(
+                        "阶跃星辰 StepAudio ASR 返回 HTTP {}：{}",
+                        status.as_u16(),
+                        brief
+                    ));
+                }
+                let mut shown = String::new();
+                let mut done_text: Option<String> = None;
+                read_sse_events(resp, |v| {
+                    match v.get("type").and_then(|s| s.as_str()).unwrap_or("") {
+                        "transcript.text.delta" => {
+                            if let Some(d) = v.get("delta").and_then(|s| s.as_str()) {
+                                if !d.is_empty() {
+                                    sink.push(SubtitleEvent::Partial(d.to_string()));
+                                    shown.push_str(d);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        "transcript.text.done" => {
+                            if let Some(t) = v.get("text").and_then(|s| s.as_str()) {
+                                done_text = Some(t.to_string());
+                            }
+                            Ok(false)
+                        }
+                        "error" => {
+                            let msg = v
+                                .get("message")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("unknown error");
+                            Err(anyhow!("阶跃星辰 StepAudio ASR 错误：{msg}"))
+                        }
+                        _ => Ok(true),
+                    }
+                })
+                .await?;
+                let final_text = done_text.unwrap_or_else(|| shown.clone());
+                let t = final_text.trim();
+                if !t.is_empty() {
+                    sink.push(SubtitleEvent::Final(t.to_string()));
+                } else if !shown.trim().is_empty() {
+                    sink.push(SubtitleEvent::Final(shown.trim().to_string()));
+                }
+            }
+            packer.abort();
+            Ok(())
+        }
+    }
+}
+
+// ---------- 火山方舟 · Seed 2.0 lite 全模态音频理解转写（Responses API 流式） ----------
+
+pub mod ark_seed {
+    use super::*;
+    use std::time::Duration;
+
+    const DEFAULT_ENDPOINT: &str = "https://ark.cn-beijing.volces.com/api/v3/responses";
+    const DEFAULT_MODEL: &str = "doubao-seed-2-0-lite-260428";
+    /// 句子切分：停顿 700ms 视为一句结束；连续说话 15 秒强制切一次。
+    const SEG_SILENCE_MS: u32 = 700;
+    const SEG_MAX_MS: u32 = 15_000;
+    const DEFAULT_PROMPT: &str = "请把这段音频逐字转写为文字。只输出转写结果本身，不要翻译、不要解释、不要添加多余内容；保持说话者原本的语言。";
+
+    pub struct ArkSeed {
+        cfg: LlmConfig,
+        endpoint: String,
+    }
+
+    impl ArkSeed {
+        pub fn new(cfg: LlmConfig) -> Result<Self> {
+            if cfg.api_key.trim().is_empty() {
+                return Err(anyhow!(
+                    "火山方舟 API Key 为空：请在管理面板填写方舟控制台的 API Key"
+                ));
+            }
+            let endpoint = cfg
+                .endpoint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+            Ok(Self { cfg, endpoint })
+        }
+
+        fn model(&self) -> String {
+            let m = self.cfg.model.trim();
+            if m.is_empty() {
+                DEFAULT_MODEL.to_string()
+            } else {
+                m.to_string()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ArkSeed {
+        fn name(&self) -> &'static str {
+            "ark-seed"
+        }
+
+        async fn run(
+            self: Arc<Self>,
+            audio_rx: tokio::sync::mpsc::Receiver<Vec<i16>>,
+            sink: SubtitleSink,
+        ) -> Result<()> {
+            let client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .context("初始化 HTTP 客户端失败")?;
+            let (seg_tx, mut seg_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(4);
+            let packer = spawn_utterance_packer(audio_rx, seg_tx, SEG_SILENCE_MS, SEG_MAX_MS);
+            let model = self.model();
+            let prompt = self
+                .cfg
+                .system_prompt
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(DEFAULT_PROMPT)
+                .to_string();
+
+            while let Some(seg) = seg_rx.recv().await {
+                let pcm = pcm_to_bytes(&seg);
+                let wav = pcm16_to_wav(&pcm, 16_000);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+                let body = serde_json::json!({
+                    "model": model,
+                    "stream": true,
+                    "input": [{
+                        "role": "user",
+                        "content": [
+                            { "type": "input_audio", "audio_url": format!("data:audio/wav;base64,{b64}") },
+                            { "type": "input_text", "text": prompt }
+                        ]
+                    }]
+                });
+                let resp = client
+                    .post(&self.endpoint)
+                    .bearer_auth(self.cfg.api_key.trim())
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "text/event-stream")
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("请求火山方舟 Seed 2.0 lite 音频理解失败")?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let txt = resp.text().await.unwrap_or_default();
+                    let brief: String = txt.chars().take(300).collect();
+                    return Err(anyhow!(
+                        "火山方舟 Seed 2.0 lite 返回 HTTP {}：{}",
+                        status.as_u16(),
+                        brief
+                    ));
+                }
+                let mut shown = String::new();
+                read_sse_events(resp, |v| {
+                    match v.get("type").and_then(|s| s.as_str()).unwrap_or("") {
+                        "response.output_text.delta" => {
+                            if let Some(d) = v.get("delta").and_then(|s| s.as_str()) {
+                                if !d.is_empty() {
+                                    sink.push(SubtitleEvent::Partial(d.to_string()));
+                                    shown.push_str(d);
+                                }
+                            }
+                            Ok(true)
+                        }
+                        "response.completed" => Ok(false),
+                        "response.failed" => {
+                            let detail = v.get("response").and_then(|r| r.get("error")).cloned();
+                            Err(anyhow!(
+                                "火山方舟 Seed 2.0 lite 转写失败：{}",
+                                detail.unwrap_or_else(|| v.clone())
+                            ))
+                        }
+                        "error" => {
+                            let detail = v
+                                .get("error")
+                                .cloned()
+                                .or_else(|| v.get("message").cloned())
+                                .unwrap_or_else(|| v.clone());
+                            Err(anyhow!("火山方舟 Seed 2.0 lite 返回错误：{}", detail))
+                        }
+                        _ => Ok(true),
+                    }
+                })
+                .await?;
+                let t = shown.trim();
+                if !t.is_empty() {
+                    sink.push(SubtitleEvent::Final(t.to_string()));
+                }
+            }
+            packer.abort();
+            Ok(())
+        }
+    }
+}
+
 // ---------- Helpers shared by providers ----------
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ProviderCapabilities {
     pub supports_streaming_transcript: bool,
     pub sample_rate: u32,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volc_friendly_model_maps_to_resource_id() {
+        assert_eq!(
+            volc::resource_id_for("doubao-seed-asr-2.0"),
+            "volc.seedasr.sauc.duration"
+        );
+        assert_eq!(
+            volc::resource_id_for("doubao-seed-asr-2.0-concurrent"),
+            "volc.seedasr.sauc.concurrent"
+        );
+        assert_eq!(
+            volc::resource_id_for("doubao-bigasr-1.0"),
+            "volc.bigasr.sauc.duration"
+        );
+        assert_eq!(
+            volc::resource_id_for("volc.bigasr.sauc.concurrent"),
+            "volc.bigasr.sauc.concurrent"
+        );
+    }
+
+    #[test]
+    fn wav_wrapper_has_riff_header() {
+        let wav = pcm16_to_wav(&[0u8; 320], 16_000);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(wav.len(), 44 + 320);
+    }
+
+    #[test]
+    fn percent_encoding_escapes_signature_chars() {
+        assert_eq!(percent_encode("G8jDQBRg1JfeBi/YnTjyjekxfDA="), "G8jDQBRg1JfeBi%2FYnTjyjekxfDA%3D");
+    }
 }

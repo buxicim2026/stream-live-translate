@@ -18,6 +18,7 @@
 //! ~20 ms frames and pushed into the same channel the cpal capturer uses, so
 //! VAD / music detection / LLM downstream are completely unchanged.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,28 +36,47 @@ const FORMAT_I16_MONO: u32 = 0;
 /// One pipeline frame: 20 ms at 16 kHz.
 const FRAME_SAMPLES_16K: usize = 320;
 
-static SENDER: Mutex<Option<PcmSender>> = Mutex::new(None);
+/// Current pipeline's PCM sender plus a generation id. The id makes the
+/// registration guard safe when a new pipeline registers before the old
+/// pipeline's guard is dropped: dropping the stale guard used to clear the
+/// NEW sender, leaving the fresh pipeline without any audio until the next
+/// restart.
+static SENDER: Mutex<Option<(u64, PcmSender)>> = Mutex::new(None);
+static NEXT_SENDER_ID: AtomicU64 = AtomicU64::new(1);
+/// Number of live plugin ingest connections. The OBS plugin keeps its TCP
+/// link across engine pipeline restarts, so a quick reconnect must not flip
+/// `audio_active` off while another connection is already feeding audio.
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of currently connected audio ingest clients.
+pub fn active_connections() -> usize {
+    ACTIVE_CONNS.load(Ordering::SeqCst)
+}
 
 /// Guard returned by [`register`]; unregisters the sender when dropped.
 pub struct Registration {
-    _private: (),
+    id: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        *SENDER.lock() = None;
+        let mut guard = SENDER.lock();
+        if matches!(guard.as_ref(), Some((id, _)) if *id == self.id) {
+            *guard = None;
+        }
     }
 }
 
 /// Register the raw-PCM sender of the currently active pipeline so ingest
 /// connections can feed frames into it.
 pub fn register(tx: PcmSender) -> Registration {
-    *SENDER.lock() = Some(tx);
-    Registration { _private: () }
+    let id = NEXT_SENDER_ID.fetch_add(1, Ordering::SeqCst);
+    *SENDER.lock() = Some((id, tx));
+    Registration { id }
 }
 
 fn try_send_frame(frame: Vec<i16>) {
-    if let Some(tx) = SENDER.lock().as_ref() {
+    if let Some((_, tx)) = SENDER.lock().as_ref() {
         // Best-effort send; drop on backpressure (same policy as cpal path).
         let _ = tx.try_send(frame);
     }
@@ -144,6 +164,7 @@ async fn handle_conn(state: Arc<AppState>, mut stream: TcpStream) -> Result<()> 
         return Err(anyhow!("implausible ingest sample rate {in_rate}"));
     }
 
+    ACTIVE_CONNS.fetch_add(1, Ordering::SeqCst);
     {
         let mut s = state.status.write();
         s.audio_active = true;
@@ -152,11 +173,12 @@ async fn handle_conn(state: Arc<AppState>, mut stream: TcpStream) -> Result<()> 
     info!(rate = in_rate, "OBS filter audio stream connected");
 
     let result = pump_audio(&state, &mut stream, in_rate).await;
-    {
+    let remaining = ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+    if remaining == 0 {
         let mut s = state.status.write();
         s.audio_active = false;
     }
-    info!("OBS filter audio stream disconnected");
+    info!(connections = remaining, "OBS filter audio stream disconnected");
     result
 }
 

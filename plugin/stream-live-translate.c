@@ -932,12 +932,43 @@ static void filter_update(void *data, obs_data_t *settings)
 	}
 }
 
+/* Returns true when the source this filter is attached to is currently
+ * visible in the program output. Hidden scene items, items that only live
+ * in a scene which is not currently active, and hidden groups all drop
+ * obs_source_active() to false. Pure audio sources are active whenever
+ * their scene item is visible, even though they have nothing to render.
+ * obs_filter_get_parent() is only valid inside filter callbacks. */
+static bool filter_source_visible(struct slt_filter *f)
+{
+	if (!f || !f->source)
+		return false;
+	obs_source_t *parent = obs_filter_get_parent(f->source);
+	if (!parent)
+		return false;
+	return obs_source_active(parent);
+}
+
 static struct obs_audio_data *filter_audio(void *data,
 					   struct obs_audio_data *audio)
 {
 	struct slt_filter *f = data;
 	if (!f || !f->enabled || !audio || audio->frames == 0)
 		return audio;
+
+	/* Pause translation while the monitored source is invisible — even
+	 * if the media source / live stream keeps playing in the background.
+	 * Drop the audio instead of forwarding it, and discard whatever is
+	 * still buffered so nothing stale is translated when the source is
+	 * shown again. */
+	if (!filter_source_visible(f)) {
+		slt_mutex_lock(&g_sender.mutex);
+		if (g_sender.used > 0) {
+			g_sender.head = g_sender.tail = g_sender.used = 0;
+			g_sender.resample_pos = 0;
+		}
+		slt_mutex_unlock(&g_sender.mutex);
+		return audio;
+	}
 
 	/* OBS audio filters receive planar float samples. For subtitles we
 	 * only need a mono downmix, so use at most the first two (L/R)
